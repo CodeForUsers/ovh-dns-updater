@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-
 # Copyright 2025 David C.G. (CodeForUsers)
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -15,208 +13,296 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Requisitos del script:
-# pip install ovh requests
+"""Actualiza el registro A, y si se pide el AAAA, de un nombre en OVH."""
 
-# INFO:
-# Titulo: OVH DNS Updater Script
-# Versión: 25.08.15
-# Github: https://github.com/codeforusers
-
-
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-Actualiza el registro A (y opcionalmente AAAA) de un dominio/subdominio en OVH
-cuando cambia la IP pública, usando credenciales guardadas en un archivo .env.
-"""
-
+import ipaddress
 import json
 import os
 import sys
+import tempfile
 import time
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
-import requests
 import ovh
+import requests
 from dotenv import load_dotenv
 
-
-# === 1. Acceso a la configuración y datos de usuario
-
-# Carpeta donde está este script
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_ENV = os.path.join(SCRIPT_DIR, "configuracion.env")
+CABECERAS = {"User-Agent": "ovh-dns-updater/1.1"}
 
-# Lee variable de entorno OVH_ENV_FILE, o por defecto usa el .env en la misma carpeta
-ENV_PATH = os.getenv("OVH_ENV_FILE", os.path.join(SCRIPT_DIR, "configuracion_ovh.env"))
 
-if not os.path.exists(ENV_PATH):
-    print(f"No se encontró el archivo de entorno: {ENV_PATH}", file=sys.stderr)
-    sys.exit(2)
+class ConfigError(Exception):
+    """Falta un dato de configuración o no es válido."""
 
-load_dotenv(dotenv_path=ENV_PATH)
 
-# === 2. Funciones auxiliares ===
+class UpdateError(Exception):
+    """No se puede actualizar el DNS con seguridad."""
+
 
 def getenv_bool(name: str, default: bool = False) -> bool:
-    """Lee booleanos desde entorno (1/true/yes/on)."""
-    val = os.getenv(name, "").strip().lower()
-    return val in {"1", "true", "yes", "y", "on"} if val else default
+    valor = os.getenv(name, "").strip().lower()
+    if not valor:
+        return default
+    if valor in {"1", "true", "yes", "y", "on"}:
+        return True
+    if valor in {"0", "false", "no", "n", "off"}:
+        return False
+    raise ConfigError(f"{name} tiene que ser 0 o 1.")
+
 
 def getenv_int(name: str, default: int) -> int:
-    """Lee enteros desde entorno, con valor por defecto."""
-    try:
-        return int(os.getenv(name, "").strip() or default)
-    except ValueError:
+    bruto = os.getenv(name, "").strip()
+    if not bruto:
         return default
-
-def get_env_or_exit(name: str) -> str:
-    """Obtiene una variable obligatoria o sale."""
-    val = os.getenv(name)
-    if not val:
-        print(f"Falta variable requerida: {name}", file=sys.stderr)
-        sys.exit(2)
-    return val
-
-def get_public_ip(url: str, family: str) -> Optional[str]:
-    """Devuelve la IP pública consultando un servicio HTTP."""
     try:
-        r = requests.get(url, timeout=10)
-        r.raise_for_status()
-        ip = r.text.strip()
-        if family == "ipv4":
-            if all(p.isdigit() and 0 <= int(p) <= 255 for p in ip.split(".")):
-                return ip
-        else:
-            if ":" in ip and len(ip) <= 45:
-                return ip
-        print(f"IP {family} no válida: {ip}", file=sys.stderr)
-    except Exception as e:
-        print(f"No se pudo obtener IPv{family[-1]}: {e}", file=sys.stderr)
-    return None
+        valor = int(bruto)
+    except ValueError as exc:
+        raise ConfigError(f"{name} tiene que ser un entero.") from exc
+    if valor < 0:
+        raise ConfigError(f"{name} no puede ser negativo.")
+    return valor
 
-def load_state(path: str) -> Dict[str, str]:
+
+def required(name: str) -> str:
+    valor = os.getenv(name, "").strip()
+    if not valor:
+        raise ConfigError(f"Falta la variable {name}.")
+    return valor
+
+
+def normalizar_zona(zona: str) -> str:
+    return zona.strip().rstrip(".").lower()
+
+
+def normalizar_subdominio(valor: Optional[str]) -> str:
+    valor = (valor or "").strip().rstrip(".")
+    if valor in {"", "@"}:
+        return ""
+    return valor
+
+
+def nombre_completo(zona: str, subdominio: str) -> str:
+    return f"{subdominio}.{zona}" if subdominio else zona
+
+
+def parsear_ip(texto: str, version: int) -> Optional[str]:
     try:
-        with open(path) as f:
-            return json.load(f)
-    except Exception:
+        ip = ipaddress.ip_address(texto.strip())
+    except ValueError:
+        return None
+    if ip.version != version:
+        return None
+    if ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local:
+        return None
+    return str(ip)
+
+
+def obtener_ip_publica(url: str, version: int) -> Optional[str]:
+    etiqueta = "IPv4" if version == 4 else "IPv6"
+    try:
+        respuesta = requests.get(url, timeout=10, headers=CABECERAS)
+        respuesta.raise_for_status()
+    except requests.RequestException as exc:
+        print(f"No se pudo obtener la {etiqueta}: {exc}", file=sys.stderr)
+        return None
+
+    ip = parsear_ip(respuesta.text, version)
+    if ip is None:
+        print(f"La {etiqueta} recibida no es válida: {respuesta.text.strip()}", file=sys.stderr)
+    return ip
+
+
+def cargar_estado(ruta: str) -> Dict[str, str]:
+    try:
+        with open(ruta, encoding="utf-8") as fichero:
+            datos = json.load(fichero)
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError):
+        print(f"No se pudo leer el estado en {ruta}. Se consultará OVH.", file=sys.stderr)
+        return {}
+    return datos if isinstance(datos, dict) else {}
 
-def save_state(path: str, state: Dict[str, str]) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w") as f:
-        json.dump(state, f)
 
-def fqdn(zone: str, sub: Optional[str]) -> str:
-    return f"{sub}.{zone}" if sub else zone
+def guardar_estado(ruta: str, estado: Dict[str, str]) -> None:
+    directorio = os.path.dirname(ruta)
+    if directorio:
+        os.makedirs(directorio, exist_ok=True)
+        destino_dir = directorio
+    else:
+        destino_dir = "."
 
-def ovh_client_from_env() -> ovh.Client:
+    fd, temporal = tempfile.mkstemp(prefix=".state-", dir=destino_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fichero:
+            json.dump(estado, fichero)
+            fichero.flush()
+            os.fsync(fichero.fileno())
+        os.replace(temporal, ruta)
+    except Exception:
+        try:
+            os.unlink(temporal)
+        except OSError:
+            pass
+        raise
+
+
+def cliente_ovh() -> ovh.Client:
     return ovh.Client(
-        endpoint=os.getenv("OVH_ENDPOINT", "ovh-eu"),
-        application_key=get_env_or_exit("OVH_APP_KEY"),
-        application_secret=get_env_or_exit("OVH_APP_SECRET"),
-        consumer_key=get_env_or_exit("OVH_CONSUMER_KEY"),
+        endpoint=os.getenv("OVH_ENDPOINT", "ovh-eu").strip() or "ovh-eu",
+        application_key=required("OVH_APP_KEY"),
+        application_secret=required("OVH_APP_SECRET"),
+        consumer_key=required("OVH_CONSUMER_KEY"),
     )
 
-def upsert_record(client: ovh.Client, zone: str, sub: Optional[str], field_type: str, target_ip: str, ttl: int) -> str:
-    """Crea o actualiza un registro DNS A/AAAA."""
-    params = {"fieldType": field_type}
-    if sub:
-        params["subDomain"] = sub
-    ids = client.get(f"/domain/zone/{zone}/record", **params)
-    changed = False
-    if ids:
-        for rec_id in ids:
-            rec = client.get(f"/domain/zone/{zone}/record/{rec_id}")
-            if rec.get("target") != target_ip or int(rec.get("ttl", ttl)) != ttl:
-                payload = {"fieldType": field_type, "target": target_ip, "ttl": ttl}
-                if sub:
-                    payload["subDomain"] = sub
-                client.put(f"/domain/zone/{zone}/record/{rec_id}", **payload)
-                changed = True
-        return "updated" if changed else "unchanged"
-    else:
-        payload = {"fieldType": field_type, "target": target_ip, "ttl": ttl}
-        if sub:
-            payload["subDomain"] = sub
-        client.post(f"/domain/zone/{zone}/record", **payload)
+
+def registro_coincide(registro: dict, tipo: str, subdominio: str) -> bool:
+    tipo_real = str(registro.get("fieldType") or "")
+    sub_real = registro.get("subDomain") or ""
+    return tipo_real == tipo and sub_real == subdominio
+
+
+def listar_registros_exactos(cliente, zona: str, subdominio: str, tipo: str) -> List[dict]:
+    ids = cliente.get(
+        f"/domain/zone/{zona}/record",
+        fieldType=tipo,
+        subDomain=subdominio,
+    )
+    encontrados = []
+    for registro_id in ids or []:
+        registro = cliente.get(f"/domain/zone/{zona}/record/{registro_id}")
+        if registro_coincide(registro, tipo, subdominio):
+            encontrados.append(registro)
+    return encontrados
+
+
+def upsert_registro(cliente, zona: str, subdominio: str, tipo: str, ip: str, ttl: int) -> str:
+    coincidencias = listar_registros_exactos(cliente, zona, subdominio, tipo)
+    nombre = nombre_completo(zona, subdominio)
+    if len(coincidencias) > 1:
+        raise UpdateError(
+            f"Hay {len(coincidencias)} registros {tipo} para {nombre}. Deja uno solo antes de actualizar."
+        )
+
+    if not coincidencias:
+        cliente.post(
+            f"/domain/zone/{zona}/record",
+            fieldType=tipo,
+            subDomain=subdominio,
+            target=ip,
+            ttl=ttl,
+        )
         return "created"
 
+    actual = coincidencias[0]
+    ttl_actual = actual.get("ttl")
+    mismo_ttl = int(ttl if ttl_actual is None else ttl_actual) == ttl
+    if actual.get("target") == ip and mismo_ttl:
+        return "unchanged"
 
-# === 3. Lógica principal ===
+    cliente.put(
+        f"/domain/zone/{zona}/record/{actual['id']}",
+        target=ip,
+        ttl=ttl,
+    )
+    return "updated"
 
-def main():
-    zone = get_env_or_exit("OVH_ZONE")
-    subdomain = os.getenv("OVH_SUBDOMAIN", "").strip() or None
-    ttl = getenv_int("OVH_TTL", 300)
-    want_ipv6 = getenv_bool("WANT_IPV6", False)
-    force_remote_check = getenv_bool("FORCE_REMOTE_CHECK", False)
-    state_path = os.getenv("STATE_FILE", "/var/lib/ovh_dns_updater/state.json")
 
-    ip_service_v4 = os.getenv("IP_SERVICE_V4", "https://api.ipify.org")
-    ip_service_v6 = os.getenv("IP_SERVICE_V6", "https://api6.ipify.org")
+def ips_sin_cambio(estado: Dict[str, str], ipv4: str, ipv6: Optional[str], quiere_ipv6: bool) -> bool:
+    if estado.get("last_ipv4") != ipv4:
+        return False
+    if not quiere_ipv6:
+        return True
+    return bool(ipv6) and estado.get("last_ipv6") == ipv6
 
+
+def cargar_entorno(ruta: str) -> None:
+    if not os.path.isfile(ruta):
+        raise ConfigError(
+            f"No se encontró el archivo de entorno: {ruta}. Copia configuracion.env.example."
+        )
+    load_dotenv(dotenv_path=ruta)
+
+
+def main() -> int:
     try:
-        client = ovh_client_from_env()
-    except SystemExit:
-        raise
-    except Exception as e:
-        print(f"Error creando cliente OVH: {e}", file=sys.stderr)
-        sys.exit(5)
+        cargar_entorno(os.getenv("OVH_ENV_FILE", DEFAULT_ENV))
+        zona = normalizar_zona(required("OVH_ZONE"))
+        subdominio = normalizar_subdominio(os.getenv("OVH_SUBDOMAIN", ""))
+        ttl = getenv_int("OVH_TTL", 300)
+        quiere_ipv6 = getenv_bool("WANT_IPV6", False)
+        forzar = getenv_bool("FORCE_REMOTE_CHECK", False)
+        ruta_estado = os.getenv("STATE_FILE", "/var/lib/ovh_dns_updater/state.json").strip()
+        servicio_v4 = os.getenv("IP_SERVICE_V4", "https://api.ipify.org").strip()
+        servicio_v6 = os.getenv("IP_SERVICE_V6", "https://api6.ipify.org").strip()
+        cliente = cliente_ovh()
+    except ConfigError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(f"No se pudo crear el cliente de OVH: {exc}", file=sys.stderr)
+        return 5
 
-    ipv4 = get_public_ip(ip_service_v4, "ipv4")
+    ipv4 = obtener_ip_publica(servicio_v4, 4)
     if ipv4 is None:
-        sys.exit(3)
+        return 3
 
-    ipv6 = get_public_ip(ip_service_v6, "ipv6") if want_ipv6 else None
+    ipv6 = None
+    ipv6_fallida = False
+    if quiere_ipv6:
+        ipv6 = obtener_ip_publica(servicio_v6, 6)
+        ipv6_fallida = ipv6 is None
 
-    state = load_state(state_path)
-    last_v4 = state.get("last_ipv4")
-    last_v6 = state.get("last_ipv6")
+    estado = cargar_estado(ruta_estado)
+    ahora = time.strftime("%Y-%m-%d %H:%M:%S")
+    nombre = nombre_completo(zona, subdominio)
 
-    fqdn_name = fqdn(zone, subdomain)
-    now = time.strftime("%Y-%m-%d %H:%M:%S")
-    actions = []
-    did_change = False
+    if not forzar and not ipv6_fallida and ips_sin_cambio(estado, ipv4, ipv6, quiere_ipv6):
+        extra = f" AAAA={ipv6}" if ipv6 else ""
+        print(f"[{ahora}] Sin cambios: {nombre} A={ipv4}{extra}")
+        return 0
 
-    if not force_remote_check:
-        if ipv4 == last_v4 and ((not want_ipv6) or ipv6 == last_v6):
-            print(f"[{now}] Sin cambios: {fqdn_name} A={ipv4}"
-                  + (f" AAAA={ipv6}" if ipv6 else ""))
-            sys.exit(0)
-
+    acciones = []
+    hubo_cambio = False
     try:
-        act4 = upsert_record(client, zone, subdomain, "A", ipv4, ttl)
-        actions.append(f"A:{act4}")
-        if act4 in {"created", "updated"}:
-            did_change = True
+        accion_v4 = upsert_registro(cliente, zona, subdominio, "A", ipv4, ttl)
+        acciones.append(f"A:{accion_v4}")
+        if accion_v4 in {"created", "updated"}:
+            hubo_cambio = True
 
-        if want_ipv6 and ipv6:
-            act6 = upsert_record(client, zone, subdomain, "AAAA", ipv6, ttl)
-            actions.append(f"AAAA:{act6}")
-            if act6 in {"created", "updated"}:
-                did_change = True
+        if quiere_ipv6 and ipv6:
+            accion_v6 = upsert_registro(cliente, zona, subdominio, "AAAA", ipv6, ttl)
+            acciones.append(f"AAAA:{accion_v6}")
+            if accion_v6 in {"created", "updated"}:
+                hubo_cambio = True
 
-        if did_change:
-            client.post(f"/domain/zone/{zone}/refresh")
+        if hubo_cambio:
+            cliente.post(f"/domain/zone/{zona}/refresh")
+    except UpdateError as exc:
+        print(str(exc), file=sys.stderr)
+        return 4
+    except ovh.APIError as exc:
+        print(f"Error OVH: {exc}", file=sys.stderr)
+        return 4
+    except Exception as exc:
+        print(f"No se pudo actualizar el DNS: {exc}", file=sys.stderr)
+        return 5
 
-    except ovh.APIError as e:
-        print(f"Error OVH: {e}", file=sys.stderr)
-        sys.exit(4)
-    except Exception as e:
-        print(f"Error actualización: {e}", file=sys.stderr)
-        sys.exit(5)
+    estado["last_ipv4"] = ipv4
+    if quiere_ipv6 and ipv6:
+        estado["last_ipv6"] = ipv6
+    estado["last_run"] = ahora
+    try:
+        guardar_estado(ruta_estado, estado)
+    except OSError as exc:
+        print(f"El DNS se actualizó, pero no se pudo guardar el estado: {exc}", file=sys.stderr)
+        return 5
 
-    state["last_ipv4"] = ipv4
-    if want_ipv6:
-        state["last_ipv6"] = ipv6 or ""
-    state["last_run"] = now
-    save_state(state_path, state)
-
-    print(f"[{now}] {fqdn_name} -> A {ipv4}"
-          + (f", AAAA {ipv6}" if ipv6 else "")
-          + f" | TTL {ttl} | {', '.join(actions)}")
+    extra = f", AAAA {ipv6}" if ipv6 else ""
+    print(f"[{ahora}] {nombre} -> A {ipv4}{extra} | TTL {ttl} | {', '.join(acciones)}")
+    return 3 if ipv6_fallida else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
